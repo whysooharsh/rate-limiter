@@ -32,8 +32,8 @@ func main() {
 		fmt.Println("Using in-memory store")
 	}
 	handler := api.NewHandler(s, api.HandlerOptions{
-		TrustProxy:    false,
-		TrustClientID: false,
+		TrustProxy:    os.Getenv("TRUST_PROXY") == "true",
+		TrustClientID: os.Getenv("TRUST_CLIENT_ID") == "true",
 		AdminAPIKey:   os.Getenv("ADMIN_API_KEY"),
 	})
 
