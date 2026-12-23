@@ -78,16 +78,16 @@ curl -X POST http://localhost:8080/config \
 
 ## Benchmarks
 
-Apple M1 MacBook Air (8 cores, 8 GB), Go 1.27.2, Redis 8.10.2. The load tool (`hey`), the server and Redis all ran on the same machine. 200 connections, one client id, bucket set so big it never runs out, so every response is a 200.
+Run on an Apple Silicon MacBook. The load tool (`hey`), the server and Redis all ran on the same machine. 200 connections, one client id, bucket set so big it never runs out, so every response is a 200.
 
 ### HTTP
 
-| Backend     |       Throughput |    p50 |      p99 | Failed |
-| ----------- | ---------------: | -----: | -------: | -----: |
-| In-memory   | 70K to 79K req/s | 1.9 ms |   ~13 ms |      0 |
-| Redis + Lua | 33K to 35K req/s | 5.4 ms | ~10.5 ms |      0 |
+| Backend     |         Throughput |    p50 |    p99 | Failed |
+| ----------- | -----------------: | -----: | -----: | -----: |
+| In-memory   | 135K to 151K req/s | 1.0 ms | 5.4 ms |      0 |
+| Redis + Lua |   53K to 65K req/s | 3.0 ms | 5.0 ms |      0 |
 
-Throughput is the range over three runs (two 30 second runs and one 200,000 request run). Latency is from the 200,000 request run.
+Throughput is the range over several runs.
 
 ### Core benchmarks (no HTTP)
 
@@ -95,11 +95,11 @@ Buckets never run empty and refill is off, so this is just the lock and the toke
 
 | What                                   | ns/op | Allocs |
 | -------------------------------------- | ----: | -----: |
-| Bucket decision, one goroutine         |   ~14 |      0 |
-| Same bucket, 8 goroutines              |   ~86 |      0 |
-| Store lookup + decision, one goroutine |   ~57 |      0 |
-| Store, 8 goroutines, one client        |  ~175 |      0 |
-| Store, 8 goroutines, many clients      |  ~178 |      0 |
+| Bucket decision, one goroutine         |  ~4.9 |      0 |
+| Same bucket, 8 goroutines              |   ~80 |      0 |
+| Store lookup + decision, one goroutine |   ~36 |      0 |
+| Store, 8 goroutines, one client        |  ~147 |      0 |
+| Store, 8 goroutines, many clients      |  ~168 |      0 |
 
 ### Reproduce
 
@@ -127,14 +127,14 @@ hey -z 30s -c 200 -m POST -H 'Content-Type: application/json' \
   -d '{"client_id":"hotclient"}' http://localhost:8080/check
 ```
 
-### What I noticed
+### Bottlenecks I found
 
-- The bucket math is not where the time goes. In an earlier Ryzen run it was about 2.5% of CPU time under load. Most of the rest is Go's HTTP handling: reading and writing sockets, parsing headers, JSON.
-- Redis is about half as fast as in-memory (~35K vs ~73K req/s). Every check has to go to Redis and back.
-- Many requests for one client get slower per call (14 ns to 86 ns at 8 CPUs). One client's counter has to be updated one request at a time, so that's expected.
-- The store also gets slower with more CPUs when the clients are different (58 ns to 178 ns). My guess is the single lock around the client map, but I haven't confirmed it. It doesn't limit the HTTP numbers, since at ~73K checks a second the store is nowhere near its own limit.
-- k6 was the bottleneck in my first runs. On the same machine it used up to 600% CPU and got ~18K req/s where `hey` got ~30K. My first numbers were mostly measuring k6.
-- The machine matters a lot. The same code on a Ryzen 5 7520U (Linux, RAM nearly full) got ~26K in-memory and ~17K with Redis.
+- **The bucket math is not where the time goes.** Under HTTP load about 84% of server CPU is socket read/write syscalls in Go's `net/http` stack. Many requests for one client do get slower per call (4.9 ns to ~80 ns at 8 CPUs) because one bucket is serialized by its mutex, but that is still millions of checks a second, far above the HTTP rate.
+- **In-memory store: one global mutex.** A mutex profile attributes 97.5% of lock delay to `MemoryStore.Allow` (only 0.64% to `TokenBucket.Allow`). Every request takes the store-wide lock to look up the client and write `lastSeen`. Shard the client map (for example 64 to 256 shards keyed by client hash) or use `sync.Map`, store `lastSeen` as an `atomic.Int64`, and take a lock only on insert, config change, or eviction.
+- **Redis: one round trip per check, plus client overhead.** The Go profile shows ~33% of CPU in go-redis `Eval`, ~33% in socket syscalls, ~14.6% in RESP3 push-notification checks, and ~4.1% in pool health checks. Setting `opts.Protocol = 2` disables the RESP3 push path, using `redis.NewScript(...).Run` sends `EVALSHA` instead of resending the whole script on every `Eval`, and raising `PoolSize` to match concurrency removes pool waits. In a prototype this moved Redis from 65K to 73K req/s (200,000 run) and 59K to 65K req/s (30 second run). For much higher throughput, pipeline concurrent checks or lease tokens in local buckets and sync with Redis periodically.
+- **HTTP handler allocations.** The handler decodes and validates the JSON body even when `TRUST_CLIENT_ID=false` and the body is ignored. It also uses `fmt.Sprintf` and a new `json.Encoder` per response. Only parse the body when `TRUST_CLIENT_ID=true`, use `strconv.Itoa` or `AppendInt` for headers, and write static JSON bytes directly. In a prototype this raised in-memory throughput from 151K to 156K req/s (200,000 run) and 147K to 153K req/s (30 second run).
+- **k6 was the bottleneck in early runs.** On the same machine it used up to 600% CPU and got ~18K req/s where `hey` got ~30K.
+- **The machine matters a lot.** The same code got ~26K req/s in-memory and ~17K with Redis on a Ryzen 5 7520U (Linux), and ~73K and ~35K on an M1 MacBook Air.
 
 ## Limitations
 
